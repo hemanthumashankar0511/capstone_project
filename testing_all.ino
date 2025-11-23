@@ -99,6 +99,8 @@ bool loPinsAppearUnused();             // heuristic to decide if LO pins are unu
 bool loPinsAreActive();                // whether LO pins are connected to the module outputs
 int readLoPlus();                      // safe read with -1 check
 int readLoMinus();
+// NEW: forward declaration
+void appendEcgSamplesJSON(String &json, size_t windowSamples);
 
 // ============================================================================
 // esp_timer callback (keeps it short)
@@ -428,6 +430,39 @@ bool loPinsAreActive() {
 bool loPinsAppearUnused() {
   return !loPinsAreActive();
 }
+// Append last `windowSamples` ECG values to JSON as "ecg_samples":[...]
+void appendEcgSamplesJSON(String &json, size_t windowSamples) {
+  if (!ecg_ok) {
+    json += "\"ecg_samples\":[]";
+    return;
+  }
+
+  if (windowSamples > ECG_BUFFER_SIZE) windowSamples = ECG_BUFFER_SIZE;
+
+  // get a stable copy of write index
+  size_t startIdx;
+  noInterrupts();
+  size_t widx = ecgWriteIndex;
+  // we want last `windowSamples` samples: from (widx - windowSamples) .. (widx-1)
+  startIdx = (widx + ECG_BUFFER_SIZE - windowSamples) % ECG_BUFFER_SIZE;
+  interrupts();
+
+  json += "\"ecg_samples\":[";
+  for (size_t i = 0; i < windowSamples; ++i) {
+    size_t idx = startIdx + i;
+    if (idx >= ECG_BUFFER_SIZE) idx -= ECG_BUFFER_SIZE;
+
+    uint16_t sample;
+    noInterrupts();
+    sample = ecgBuffer[idx];
+    interrupts();
+
+    json += String(sample);
+    if (i < windowSamples - 1) json += ",";
+  }
+  json += "]";
+}
+
 // Return the average of the last valid SPO2 readings (or -1 if none)
 int32_t getSmoothedSpO2() {
   int count = 0;
@@ -538,23 +573,13 @@ json += "\"ds18b20_present\":" + String(ds18b20_present ? "true" : "false") + ",
   if (ecg_ok) {
     uint16_t ecgValue = latestECGValue;
 
-    bool leads_connected = true; // default assume connected
-
-    // If LO pins are active (wired to module) use them to detect lead-off.
-    // AD8232 LO outputs: LOW = connected, HIGH = disconnected
+    bool leads_connected = true;
     if (loPinsAreActive()) {
       int lo_plus_state = readLoPlus();
       int lo_minus_state = readLoMinus();
-      // If either indicates disconnected (HIGH), set leads_connected false
       if (lo_plus_state == HIGH || lo_minus_state == HIGH) {
         leads_connected = false;
-      } else {
-        leads_connected = true;
       }
-    } else {
-      // LO pins not active / unused: we cannot reliably detect electrode removal.
-      // In optional mode we assume leads are connected so ECG waveform continues to be sampled.
-      leads_connected = true;
     }
 
     json += "\"ecg\":{";
@@ -563,13 +588,19 @@ json += "\"ds18b20_present\":" + String(ds18b20_present ? "true" : "false") + ",
     json += "\"sample_rate\":" + String(ECG_SAMPLE_RATE) + ",";
     json += "\"buffer_seconds\":" + String(ECG_BUFFER_SECONDS);
     json += "}";
+
   } else {
     json += "\"ecg\":{\"value\":0,\"leads_connected\":false}";
   }
 
+  // NEW: append last 1 second (360 samples) at top level
+  json += ",";
+  appendEcgSamplesJSON(json, ECG_SAMPLE_RATE);  // 1 second window
+
   json += "}";
   return json;
 }
+
 
 // ============================================================================
 // MAIN LOOP
