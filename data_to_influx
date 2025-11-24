@@ -1,0 +1,634 @@
+import json
+import time
+import math
+import serial
+import numpy as np
+import pywt
+import neurokit2 as nk
+import tensorflow as tf
+
+# ==============================
+# INFLUXDB CONFIG
+# ==============================
+# pip install influxdb-client
+from influxdb_client import InfluxDBClient, Point
+from influxdb_client.client.write_api import SYNCHRONOUS
+
+INFLUX_URL = "http://10.126.20.101:8086"      # or "http://<raspberry_pi_ip>:8086"
+INFLUX_TOKEN = "Slw9IABGn8T4ky_nY_Gs1uHVV3LaACmkjrEjyC-FEfYAp2BpF-SnYEEce8FIEMmciHQAHuA2bRiUbggJ1Ci71g=="
+INFLUX_ORG = "myorg"
+INFLUX_BUCKET = "edgeai"
+
+DEVICE_ID = "esp32_node_01"  # tag to identify this device
+
+
+# ==============================
+# CONFIG
+# ==============================
+SERIAL_PORT = "COM4"
+BAUD_RATE = 115200
+
+TFLITE_MODEL_PATH = "models/arrhythmia_model.tflite"
+
+# ECG sampling rate (must match training AND ESP32)
+ECG_SAMPLING_RATE = 360  # Hz
+
+# Arrhythmia classes (must match training order)
+ARRHYTHMIA_CLASSES = [
+    "Normal (N)",
+    "Supraventricular (S)",
+    "Ventricular (V)",
+    "Fusion (F)",
+    "Unknown (Q)",
+]
+
+# ==============================
+# Thresholds for alerts
+# ==============================
+TEMP_FEVER = 37.8
+TEMP_HIGH_FEVER = 39.0
+TEMP_HYPOTHERMIA = 35.0
+
+SPO2_MILD_LOW = 94
+SPO2_CRITICAL_LOW = 90
+
+ACC_FREEFALL_G = 0.6
+ACC_IMPACT_G = 3.0
+
+# Alert durations
+FEVER_DURATION = 45
+HYPO_DURATION = 90
+SPO2_MILD_DURATION = 20
+SPO2_CRIT_DURATION = 10
+
+# Arrhythmia alerting
+ARR_CONF_THRESHOLD = 0.75
+ARR_MAX_BEATS_PRINT = 5
+
+
+# ==============================
+# ECG preprocessing (match training)
+# ==============================
+def denoise_ecg(ecg_signal: np.ndarray) -> np.ndarray:
+    """
+    Wavelet denoising using sym4 – same idea as training.
+    """
+    if len(ecg_signal) == 0:
+        return ecg_signal
+
+    w = pywt.Wavelet("sym4")
+    maxlev = pywt.dwt_max_level(len(ecg_signal), w.dec_len)
+    maxlev = max(1, min(maxlev, 6))
+
+    coeffs = pywt.wavedec(ecg_signal, "sym4", level=maxlev)
+
+    # mild threshold
+    threshold = 0.04
+    for i in range(1, len(coeffs)):
+        if coeffs[i].size > 0:
+            coeffs[i] = pywt.threshold(coeffs[i], threshold * np.max(coeffs[i]))
+
+    rec = pywt.waverec(coeffs, "sym4")
+    return rec[: len(ecg_signal)]
+
+
+def preprocess_ecg_for_model(raw_ecg_samples):
+    """
+    Complete preprocessing pipeline matching training.
+
+    Input: list of integers [0–4095] from ADC
+    Output: numpy array (normalized)
+    """
+    ecg = np.array(raw_ecg_samples, dtype=np.float32)
+
+    # Denoise
+    ecg_denoised = denoise_ecg(ecg)
+
+    # Z-score normalization
+    mean = np.mean(ecg_denoised)
+    std = np.std(ecg_denoised)
+
+    if std < 1e-6:
+        # almost flat signal – return zeros to avoid NaN
+        return np.zeros_like(ecg_denoised, dtype=np.float32)
+
+    ecg_normalized = (ecg_denoised - mean) / std
+    return ecg_normalized.astype(np.float32)
+
+
+# ==============================
+# TFLite model wrapper
+# ==============================
+class ArrhythmiaTFLiteModel:
+    def __init__(self, model_path: str):
+        print(f"Loading TFLite model from {model_path}...")
+        self.interpreter = tf.lite.Interpreter(model_path=model_path)
+        self.interpreter.allocate_tensors()
+
+        self.input_details = self.interpreter.get_input_details()
+        self.output_details = self.interpreter.get_output_details()
+
+        in_shape = self.input_details[0]["shape"]
+        print(f"Raw model input shape: {in_shape}")
+
+        # Handle different possible shapes:
+        #  - [None, 360, 1] or [1, 360, 1]
+        #  - [360, 1]
+        if len(in_shape) == 3:
+            # [batch, time, channels]
+            self.expected_len = int(in_shape[1])
+            self.n_channels = int(in_shape[2])
+        elif len(in_shape) == 2:
+            # [time, channels]
+            self.expected_len = int(in_shape[0])
+            self.n_channels = int(in_shape[1])
+        else:
+            raise ValueError(f"Unsupported input shape: {in_shape}")
+
+        print(f"Model expects {self.expected_len} ECG samples and {self.n_channels} channel(s)")
+        print(f"Input dtype: {self.input_details[0]['dtype']}")
+        print(f"Output shape: {self.output_details[0]['shape']}")
+
+    def predict_beat(self, beat_segment: np.ndarray):
+        """
+        Predict arrhythmia class for a single beat.
+
+        beat_segment: 1D array of length expected_len, already normalized.
+        Returns: (class_index, confidence)
+        """
+        if len(beat_segment) != self.expected_len:
+            raise ValueError(
+                f"Expected {self.expected_len} samples, got {len(beat_segment)}"
+            )
+
+        # reshape according to model: (1, time, channels)
+        model_input = beat_segment.astype(np.float32).reshape(
+            1, self.expected_len, self.n_channels
+        )
+
+        self.interpreter.set_tensor(self.input_details[0]["index"], model_input)
+        self.interpreter.invoke()
+        output = self.interpreter.get_tensor(self.output_details[0]["index"])
+
+        probs = output[0]
+        class_idx = int(np.argmax(probs))
+        confidence = float(probs[class_idx])
+        return class_idx, confidence
+
+
+# ==============================
+# Timed alerts
+# ==============================
+class TimedAlert:
+    def __init__(self, duration_s: float):
+        self.duration_s = duration_s
+        self.start_time = None
+        self.already_alerted = False
+
+    def update(self, condition: bool) -> bool:
+        """
+        Returns True when alert should be fired.
+        """
+        now = time.time()
+        if condition:
+            if self.start_time is None:
+                self.start_time = now
+            if (not self.already_alerted) and (now - self.start_time >= self.duration_s):
+                self.already_alerted = True
+                return True
+        else:
+            self.start_time = None
+            self.already_alerted = False
+        return False
+
+
+temp_fever_alert = TimedAlert(FEVER_DURATION)
+temp_high_fever_alert = TimedAlert(30)
+temp_hypo_alert = TimedAlert(HYPO_DURATION)
+spo2_mild_alert = TimedAlert(SPO2_MILD_DURATION)
+spo2_crit_alert = TimedAlert(SPO2_CRIT_DURATION)
+
+
+# ==============================
+# Fall detection
+# ==============================
+def compute_fall_status(accel_dict, gyro_dict):
+    """
+    Simple fall detection heuristic.
+    """
+    ax = accel_dict.get("x", 0.0)
+    ay = accel_dict.get("y", 0.0)
+    az = accel_dict.get("z", 0.0)
+    gx = gyro_dict.get("x", 0.0)
+    gy = gyro_dict.get("y", 0.0)
+    gz = gyro_dict.get("z", 0.0)
+
+    g_mag = math.sqrt(ax**2 + ay**2 + az**2) / 9.81
+    gyro_mag = math.sqrt(gx**2 + gy**2 + gz**2)
+
+    status = "NORMAL"
+    if g_mag < ACC_FREEFALL_G:
+        status = "POSSIBLE_FREEFALL"
+    elif g_mag > ACC_IMPACT_G:
+        status = "IMPACT"
+
+    return status, g_mag, gyro_mag
+
+
+# ==============================
+# Very sensitive R-peak fallback
+# ==============================
+def detect_r_peaks_simple(ecg_normalized: np.ndarray, fs: int):
+    """
+    Fallback R-peak detector that works even on weak ECG.
+
+    Strategy:
+      1. Find all local maxima.
+      2. Keep only maxima above a low amplitude threshold.
+      3. Enforce a minimum distance between peaks (refractory period).
+    """
+    n = len(ecg_normalized)
+    if n < 3:
+        return np.array([], dtype=int)
+
+    mean_val = float(np.mean(ecg_normalized))
+    std_val = float(np.std(ecg_normalized))
+
+    # If the signal is almost flat, there is nothing we can do
+    if std_val < 0.05:
+        return np.array([], dtype=int)
+
+    # Local maxima
+    candidates = []
+    for i in range(1, n - 1):
+        if ecg_normalized[i] > ecg_normalized[i - 1] and ecg_normalized[i] >= ecg_normalized[i + 1]:
+            candidates.append(i)
+
+    if not candidates:
+        return np.array([], dtype=int)
+
+    candidates = np.array(candidates, dtype=int)
+
+    # Amplitude threshold: mean + 0.3 * std (quite sensitive)
+    amp_threshold = mean_val + 0.3 * std_val
+    strong = candidates[ecg_normalized[candidates] >= amp_threshold]
+
+    if strong.size == 0:
+        # If nothing passes the threshold, just use all local maxima (still limited by distance)
+        strong = candidates
+
+    # Minimum distance between peaks, in samples (e.g., 0.25 seconds)
+    min_distance = int(0.25 * fs)
+
+    selected = []
+    last_idx = -10**9
+    for idx in strong:
+        if idx - last_idx >= min_distance:
+            selected.append(idx)
+            last_idx = idx
+
+    return np.array(selected, dtype=int)
+
+
+# ==============================
+# ECG arrhythmia processing
+# ==============================
+def process_ecg_chunk(raw_ecg_samples, model: ArrhythmiaTFLiteModel):
+    """
+    Process ECG chunk and detect arrhythmias.
+
+    Input: raw_ecg_samples – list of ADC values (0–4095)
+    Returns: list of detection dictionaries.
+    """
+    if not raw_ecg_samples or len(raw_ecg_samples) < model.expected_len:
+        return []
+
+    ecg_normalized = preprocess_ecg_for_model(raw_ecg_samples)
+
+    # First try neurokit2
+    r_indices = None
+    try:
+        _, rpeaks = nk.ecg_peaks(ecg_normalized, sampling_rate=ECG_SAMPLING_RATE)
+        r_indices = rpeaks.get("ECG_R_Peaks", [])
+    except Exception as e:
+        print(f"Neurokit R-peak detection failed: {e}")
+        r_indices = []
+
+    # If neurokit finds nothing, use our simple fallback
+    if r_indices is None or len(r_indices) == 0:
+        r_indices = detect_r_peaks_simple(ecg_normalized, ECG_SAMPLING_RATE)
+        print(f"Using fallback R-peak detector, found {len(r_indices)} peaks.")
+    else:
+        r_indices = np.array(r_indices, dtype=int)
+        print(f"Neurokit detected {len(r_indices)} R-peaks.")
+
+    if len(r_indices) == 0:
+        return []
+
+    detections = []
+
+    half_window = model.expected_len // 2  # 180 for 360-sample beats
+    total_len = len(ecg_normalized)
+
+    for r_idx in r_indices:
+        # Try to center the window on R-peak, but clip to array boundaries
+        left = r_idx - half_window
+        right = r_idx + half_window
+
+        if right <= total_len and left >= 0:
+            beat_segment = ecg_normalized[left:right]
+        else:
+            # If R-peak too close to boundary, shift window
+            left = max(0, min(r_idx - half_window, total_len - model.expected_len))
+            right = left + model.expected_len
+            if right > total_len:
+                continue
+            beat_segment = ecg_normalized[left:right]
+
+        if len(beat_segment) != model.expected_len:
+            continue
+
+        try:
+            class_idx, confidence = model.predict_beat(beat_segment)
+            class_name = ARRHYTHMIA_CLASSES[class_idx]
+            detections.append(
+                {
+                    "r_index": int(r_idx),
+                    "window_start": int(left),
+                    "class_index": class_idx,
+                    "class_name": class_name,
+                    "confidence": confidence,
+                }
+            )
+        except Exception as e:
+            print(f"Prediction failed for beat around R={r_idx}: {e}")
+            continue
+
+    return detections
+
+
+# ==============================
+# InfluxDB write helpers
+# ==============================
+def write_vitals_to_influx(
+    write_api,
+    timestamp_ms,
+    spo2,
+    temperature,
+    accel,
+    fall_status,
+    g_mag,
+    arr_summary,
+):
+    try:
+        p = Point("vitals").tag("device", DEVICE_ID)
+
+        # ❌ REMOVE this block or comment it out
+        # if timestamp_ms is not None:
+        #     p = p.time(int(timestamp_ms) * 1_000_000, write_precision="ns")
+        # ✅ Let InfluxDB assign the current server time automatically
+
+        # temperature
+        if temperature is not None and temperature > -100:
+            p = p.field("temperature_c", float(temperature))
+
+        # SpO2
+        if spo2 is not None and spo2 > 0:
+            p = p.field("spo2_percent", float(spo2))
+
+        # accel
+        if accel:
+            ax = accel.get("x", 0.0)
+            ay = accel.get("y", 0.0)
+            az = accel.get("z", 0.0)
+            p = p.field("accel_x", float(ax))
+            p = p.field("accel_y", float(ay))
+            p = p.field("accel_z", float(az))
+
+        # fall detection
+        if fall_status:
+            p = p.tag("fall_status", str(fall_status))
+        if g_mag is not None:
+            p = p.field("g_magnitude", float(g_mag))
+
+        # arrhythmia summary
+        if arr_summary:
+            label = arr_summary.get("label")
+            conf = arr_summary.get("confidence")
+            n_beats = arr_summary.get("n_beats")
+
+            if label:
+                p = p.tag("ecg_class", str(label))
+            if conf is not None:
+                p = p.field("ecg_confidence", float(conf))
+            if n_beats is not None:
+                p = p.field("beats_in_chunk", int(n_beats))
+
+        write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=p)
+
+    except Exception as e:
+        print(f"[InfluxDB] vitals write failed: {e}")
+
+
+import time
+
+def write_ecg_wave_to_influx(write_api, timestamp_ms, ecg_samples):
+    if not ecg_samples:
+        return
+
+    try:
+        # Use current server time as "end of chunk"
+        base_ns = time.time_ns()
+        dt_ns = int(1_000_000_000 / ECG_SAMPLING_RATE)
+
+        points = []
+        n = len(ecg_samples)
+
+        for i, sample in enumerate(ecg_samples):
+            offset_from_end = n - 1 - i
+            ts_ns = base_ns - offset_from_end * dt_ns
+
+            p = (
+                Point("ecg_wave")
+                .tag("device", DEVICE_ID)
+                .field("value", float(sample))
+                .time(ts_ns, write_precision="ns")
+            )
+            points.append(p)
+
+        if points:
+            write_api.write(bucket=INFLUX_BUCKET, org=INFLUX_ORG, record=points)
+
+    except Exception as e:
+        print(f"[InfluxDB] ECG wave write failed: {e}")
+
+# ==============================
+# Main loop
+# ==============================
+def main():
+    print("=" * 70)
+    print("CLINICAL-GRADE ARRHYTHMIA MONITORING SYSTEM")
+    print("=" * 70)
+
+    # Load model
+    arr_model = ArrhythmiaTFLiteModel(TFLITE_MODEL_PATH)
+
+    # InfluxDB client
+    influx_client = InfluxDBClient(
+        url=INFLUX_URL,
+        token=INFLUX_TOKEN,
+        org=INFLUX_ORG,
+    )
+    write_api = influx_client.write_api(write_options=SYNCHRONOUS)
+
+    # Open serial
+    print(f"\nOpening serial port {SERIAL_PORT} at {BAUD_RATE}...")
+    ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
+    print("Serial connected.\n")
+
+    last_ecg_ts = None
+
+    try:
+        while True:
+            line = ser.readline().decode("utf-8", errors="ignore").strip()
+            if not line:
+                continue
+
+            if not (line.startswith("{") and line.endswith("}")):
+                continue
+
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                print(f"JSON parse error: {line}")
+                continue
+
+            timestamp_ms = data.get("timestamp")
+            spo2 = data.get("spo2", -1)
+            temperature = data.get("temperature")
+            accel = data.get("accelerometer", {})
+            gyro = data.get("gyroscope", {})
+            ecg_info = data.get("ecg", {})
+            ecg_samples = data.get("ecg_samples", [])
+
+            # ========== ECG + arrhythmia ==========
+            arr_detections = []
+            if ecg_samples:
+                arr_detections = process_ecg_chunk(ecg_samples, arr_model)
+
+            # Build arrhythmia summary for Influx
+            if arr_detections:
+                # pick the highest-confidence beat in this chunk
+                best_det = max(arr_detections, key=lambda d: d["confidence"])
+                arr_summary = {
+                    "label": best_det["class_name"],
+                    "confidence": best_det["confidence"],
+                    "n_beats": len(arr_detections),
+                }
+            else:
+                arr_summary = {
+                    "label": "NoBeat",
+                    "confidence": 0.0,
+                    "n_beats": 0,
+                }
+
+            # ========== temperature alerts ==========
+            if temperature is not None and temperature > -100:
+                if temp_high_fever_alert.update(temperature >= TEMP_HIGH_FEVER):
+                    print(f"\n🚨 ALERT: HIGH FEVER (T = {temperature:.2f} °C) 🚨\n")
+                elif temp_fever_alert.update(temperature >= TEMP_FEVER):
+                    print(f"\n⚠️ ALERT: Fever (T = {temperature:.2f} °C)\n")
+
+                if temp_hypo_alert.update(temperature <= TEMP_HYPOTHERMIA):
+                    print(f"\n🚨 ALERT: HYPOTHERMIA (T = {temperature:.2f} °C) 🚨\n")
+
+            # ========== SpO2 alerts ==========
+            if spo2 is not None and spo2 > 0:
+                if spo2_crit_alert.update(spo2 <= SPO2_CRITICAL_LOW):
+                    print(f"\n🚨 ALERT: CRITICAL LOW SpO2 ({spo2} %) 🚨\n")
+                elif spo2_mild_alert.update(spo2 < SPO2_MILD_LOW):
+                    print(f"\n⚠️ ALERT: Low SpO2 ({spo2} %)\n")
+
+            # ========== fall detection ==========
+            fall_status, g_mag, gyro_mag = None, None, None
+            if accel and gyro:
+                fall_status, g_mag, gyro_mag = compute_fall_status(accel, gyro)
+                if fall_status != "NORMAL":
+                    print(f"\n⚠️ FALL ALERT: {fall_status} (|g|={g_mag:.2f} g)\n")
+
+            # ========== write vitals & ECG waveform to InfluxDB ==========
+            write_vitals_to_influx(
+                write_api=write_api,
+                timestamp_ms=timestamp_ms,
+                spo2=spo2,
+                temperature=temperature,
+                accel=accel,
+                fall_status=fall_status,
+                g_mag=g_mag,
+                arr_summary=arr_summary,
+            )
+
+            if ecg_samples:
+                write_ecg_wave_to_influx(write_api, timestamp_ms, ecg_samples)
+
+            # ========== print status ==========
+            print("\n" + "=" * 70)
+            print(f"Time: {timestamp_ms} ms")
+
+            if temperature is not None:
+                print(f"Temperature: {temperature:.2f} °C")
+
+            if spo2 and spo2 > 0:
+                print(f"SpO2: {spo2} %")
+            else:
+                print("SpO2: N/A")
+
+            if accel:
+                print(
+                    f"Accel: x={accel.get('x', 0):.3f}, y={accel.get('y', 0):.3f}, "
+                    f"z={accel.get('z', 0):.3f} m/s²"
+                )
+
+            if fall_status:
+                print(f"Fall Status: {fall_status} (|g|={g_mag:.2f} g)")
+
+            # ECG info
+            if ecg_samples:
+                print(f"ECG: {len(ecg_samples)} samples collected")
+
+                if timestamp_ms and last_ecg_ts:
+                    dt = (timestamp_ms - last_ecg_ts) / 1000.0
+                    if dt > 0:
+                        eff_rate = len(ecg_samples) / dt
+                        print(f"Effective ECG sampling: {eff_rate:.1f} Hz")
+
+                last_ecg_ts = timestamp_ms
+
+            # ========== arrhythmia detections ==========
+            if arr_detections:
+                print(f"🫀 Beats detected in this chunk: {len(arr_detections)}")
+                for det in arr_detections[:ARR_MAX_BEATS_PRINT]:
+                    label = det["class_name"]
+                    conf = det["confidence"]
+                    flag = ""
+                    if label != "Normal (N)" and conf >= ARR_CONF_THRESHOLD:
+                        flag = "  ⟵ ABNORMAL"
+                    print(
+                        f"   R@sample {det['r_index']:4d}: {label} "
+                        f"({conf:.1%} confidence){flag}"
+                    )
+            else:
+                print("🫀 ECG: No clear beats detected in this chunk (very weak or flat signal).")
+
+            print("=" * 70)
+
+    except KeyboardInterrupt:
+        print("\nStopping monitoring...")
+    finally:
+        ser.close()
+        influx_client.close()
+        print("Serial closed. InfluxDB client closed. Goodbye.")
+
+
+if __name__ == "__main__":
+    main()
